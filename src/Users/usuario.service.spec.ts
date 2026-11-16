@@ -236,11 +236,17 @@ describe('UsuarioService.findAllPaginado — paginación', () => {
 describe('UsuarioService.findAllPaginado — filtros', () => {
   beforeEach(() => jest.clearAllMocks());
 
-  it('por defecto solo trae cuentas activas', async () => {
+  it('por defecto trae cuentas activas e inactivas sin imponer un filtro', async () => {
     const { service, qb } = crearServicio();
 
     await service.findAllPaginado();
 
+    expect(qb.andWhere).not.toHaveBeenCalled();
+  });
+
+  it('permite filtrar explícitamente las activas', async () => {
+    const { service, qb } = crearServicio();
+    await service.findAllPaginado(1, 10, undefined, undefined, 'active');
     expect(qb.andWhere).toHaveBeenCalledWith('usuario.isActive = :isActive', {
       isActive: true,
     });
@@ -261,9 +267,12 @@ describe('UsuarioService.findAllPaginado — filtros', () => {
 
     await service.findAllPaginado(1, 10, undefined, 'admin');
 
-    expect(qb.andWhere).toHaveBeenCalledWith('usuario.role = :role', {
-      role: 'admin',
-    });
+    expect(qb.andWhere).toHaveBeenCalledWith(
+      expect.stringContaining('FROM usuario_roles ur'),
+      {
+        role: 'admin',
+      },
+    );
   });
 
   it('busca sin distinguir mayúsculas por nombre, email o teléfono', async () => {
@@ -332,9 +341,10 @@ describe('UsuarioService.obtenerNombrePorCedula — caché', () => {
     );
     const { service } = crearServicio();
 
-    await expect(
-      service.obtenerNombrePorCedula('102340567'),
-    ).resolves.toEqual({ estado: 'encontrada', nombre: 'ANA PEREZ SOLIS' });
+    await expect(service.obtenerNombrePorCedula('102340567')).resolves.toEqual({
+      estado: 'encontrada',
+      nombre: 'ANA PEREZ SOLIS',
+    });
     await service.obtenerNombrePorCedula('102340567');
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -348,9 +358,9 @@ describe('UsuarioService.obtenerNombrePorCedula — caché', () => {
     );
     const { service } = crearServicio();
 
-    await expect(
-      service.obtenerNombrePorCedula('102340567'),
-    ).resolves.toEqual({ estado: 'no_encontrada' });
+    await expect(service.obtenerNombrePorCedula('102340567')).resolves.toEqual({
+      estado: 'no_encontrada',
+    });
 
     jest.setSystemTime(new Date('2026-01-01T00:04:59Z'));
     await service.obtenerNombrePorCedula('102340567');
@@ -370,12 +380,13 @@ describe('UsuarioService.obtenerNombrePorCedula — caché', () => {
     );
     const { service } = crearServicio();
 
-    await expect(
-      service.obtenerNombrePorCedula('102340567'),
-    ).resolves.toEqual({ estado: 'error' });
-    await expect(
-      service.obtenerNombrePorCedula('102340567'),
-    ).resolves.toEqual({ estado: 'encontrada', nombre: 'ANA PEREZ SOLIS' });
+    await expect(service.obtenerNombrePorCedula('102340567')).resolves.toEqual({
+      estado: 'error',
+    });
+    await expect(service.obtenerNombrePorCedula('102340567')).resolves.toEqual({
+      estado: 'encontrada',
+      nombre: 'ANA PEREZ SOLIS',
+    });
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });

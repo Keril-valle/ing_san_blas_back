@@ -31,6 +31,34 @@ const personaRepo = (
 };
 
 describe('BusquedaNormalizadaService', () => {
+  it('normaliza guiones y espacios de la cédula también en la columna consultada', async () => {
+    const query = jest
+      .fn<Promise<unknown[]>, [string, unknown[]]>()
+      .mockResolvedValueOnce([{ total: 1 }])
+      .mockResolvedValueOnce([]);
+    const service = new BusquedaNormalizadaService({
+      query,
+    } as unknown as DataSource);
+    await service.buscar({ cedula: ' 1-2345 6789 ' });
+    expect(query.mock.calls[0][0]).toContain(
+      "regexp_replace(lower(p.cedula), '[-\\s]', '', 'g')",
+    );
+    expect(query.mock.calls[0][1][0]).toBe('%123456789%');
+  });
+
+  it('no reserva parámetros de libro que se ignoran al consultar comuniones', async () => {
+    const query = jest
+      .fn<Promise<unknown[]>, [string, unknown[]]>()
+      .mockResolvedValueOnce([{ total: 0 }])
+      .mockResolvedValueOnce([]);
+    const service = new BusquedaNormalizadaService({
+      query,
+    } as unknown as DataSource);
+    await service.buscar({ tipo: TipoSacramentoRegistro.Comunion, libro: '1' });
+    expect(query.mock.calls[0][1]).toEqual([]);
+    expect(query.mock.calls[1][1]).toEqual([0, 20]);
+    expect(query.mock.calls[1][0]).toContain('OFFSET $1 LIMIT $2');
+  });
   it('applies filters and pagination in the database query', async () => {
     const query = jest
       .fn()
@@ -396,7 +424,7 @@ describe('BusquedaNormalizadaService', () => {
     expect(result.id).toBe(7);
   });
 
-  it('updates an existing communion via PUT even without a normalized baptism', async () => {
+  it('updates an existing communion via PUT when its baptism is registered', async () => {
     const current = {
       id: 9,
       tipo: TipoSacramentoRegistro.Comunion,
@@ -412,11 +440,16 @@ describe('BusquedaNormalizadaService', () => {
     };
     const comunionRepository = {
       update: jest.fn().mockResolvedValue(undefined),
+      findOneBy: jest.fn().mockResolvedValue({ idSacramento: 9, idPersona: 5 }),
+    };
+    const bautismoRepository = {
+      findOneBy: jest.fn().mockResolvedValue({ idSacramento: 1, idBautizado: 5 }),
     };
     const manager = {
       getRepository: jest.fn((entity) => {
         if (entity === PersonaSacramento) return personas;
         if (entity === SacramentoRegistro) return parentRepository;
+        if (entity === BautismoRegistro) return bautismoRepository;
         return comunionRepository;
       }),
       query: jest.fn().mockResolvedValue([

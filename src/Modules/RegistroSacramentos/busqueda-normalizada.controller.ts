@@ -13,6 +13,7 @@ import { Permisos } from '../../Auth/Decorators/permisos.decorator';
 import { BuscarSacramentosNormalizadosDto } from './DTO/buscar-sacramentos-normalizados.dto';
 import {
   CreateSacramentoNormalizadoDto,
+  CreateSacramentosLoteDto,
   UpdateSacramentoNormalizadoDto,
 } from './DTO/create-sacramento-normalizado.dto';
 import { BusquedaNormalizadaService } from './busqueda-normalizada.service';
@@ -45,6 +46,12 @@ export class BusquedaNormalizadaController {
   @Post()
   crear(@Body() dto: CreateSacramentoNormalizadoDto) {
     return this.busquedaService.crear(dto);
+  }
+
+  // Guarda las actas del mismo expediente juntas; si alguna falla no se guarda ninguna.
+  @Post('lote')
+  crearLote(@Body() dto: CreateSacramentosLoteDto) {
+    return this.busquedaService.crearLote(dto.sacramentos);
   }
 
   // Todos los sacramentos de la persona dueña del acta indicada (por id).

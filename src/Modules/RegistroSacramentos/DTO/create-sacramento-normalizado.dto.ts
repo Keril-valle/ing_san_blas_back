@@ -1,5 +1,7 @@
 import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
   IsArray,
   IsDateString,
   IsEnum,
@@ -241,3 +243,12 @@ export class CreateSacramentoNormalizadoDto {
 export class UpdateSacramentoNormalizadoDto extends PartialType(
   CreateSacramentoNormalizadoDto,
 ) {}
+
+export class CreateSacramentosLoteDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(4) // un expediente admite una sola acta de cada tipo en este envío
+  @ValidateNested({ each: true })
+  @Type(() => CreateSacramentoNormalizadoDto)
+  sacramentos: CreateSacramentoNormalizadoDto[];
+}

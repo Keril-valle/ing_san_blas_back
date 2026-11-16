@@ -2,6 +2,17 @@ import { BusquedaNormalizadaController } from './busqueda-normalizada.controller
 import { BusquedaNormalizadaService } from './busqueda-normalizada.service';
 
 describe('BusquedaNormalizadaController', () => {
+  it('delega el envío conjunto en una única operación del servicio', async () => {
+    const crearLote = jest.fn().mockResolvedValue([{ id: 1 }, { id: 2 }]);
+    const controller = new BusquedaNormalizadaController({
+      crearLote,
+    } as unknown as BusquedaNormalizadaService);
+    const sacramentos = [{ tipo: 'bautismo' }, { tipo: 'comunion' }];
+    await expect(controller.crearLote({ sacramentos } as never)).resolves.toHaveLength(2);
+    expect(crearLote).toHaveBeenCalledTimes(1);
+    expect(crearLote).toHaveBeenCalledWith(sacramentos);
+  });
+
   it('delegates the search filters to the normalized service', async () => {
     const filters = { page: 1, pageSize: 20 };
     const result = {

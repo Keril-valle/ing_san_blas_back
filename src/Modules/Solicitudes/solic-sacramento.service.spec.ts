@@ -88,6 +88,10 @@ describe('SolicSacramentoService.rechazarSolicitud', () => {
     );
     expect(queryRunner.commitTransaction).toHaveBeenCalled();
     expect(queryRunner.rollbackTransaction).not.toHaveBeenCalled();
+    expect(queryRunner.manager.findOne).toHaveBeenCalledWith(SolicSacramento, {
+      where: { id: 3 },
+      lock: { mode: 'pessimistic_write' },
+    });
   });
 
   it('devuelve 404 cuando la solicitud no existe y revierte la transacción', async () => {

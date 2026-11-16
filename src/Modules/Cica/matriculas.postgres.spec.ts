@@ -6,6 +6,8 @@ import { ValidationPipe, type INestApplication } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { JwtModule, JwtService } from '@nestjs/jwt';
 import { randomBytes } from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
+import { Workbook } from 'exceljs';
 import request from 'supertest';
 import { AuthGuard } from '../../Auth/Guards/auth.guard';
 import { RolesGuard } from '../../Auth/Guards/roles.guard';
@@ -23,6 +25,8 @@ import { LimitarDireccionCica1788000000035 } from '../../migrations/178800000003
 import { LimitarTextosCatequesisBautismo1788000000036 } from '../../migrations/1788000000036-LimitarTextosCatequesisBautismo';
 import { AddUbicacionInscripcionCica1788000000039 } from '../../migrations/1788000000039-AddUbicacionInscripcionCica';
 import { AddNacionalidadCatequesisBautismo1788000000041 } from '../../migrations/1788000000041-AddNacionalidadCatequesisBautismo';
+import { AddCorreoSoftDeleteBautismo1793200000000 } from '../../migrations/1793200000000-AddCorreoSoftDeleteBautismo';
+import { BautismoMailService } from '../CatequesisBautismo/bautismo-mail.service';
 
 // Solo se ejecuta contra una BD local explícita; nunca usa DATABASE_URL del .env.
 const url = process.env.TEST_DATABASE_URL;
@@ -61,9 +65,11 @@ suite('matrículas con PostgreSQL real', () => {
     cedula: '123456789',
     nombre: 'Ana',
     apellido1: 'Pérez',
+    apellido2: 'Prueba',
     fechaNacimiento: '1990-01-01',
     nacionalidad: 'Costarricense',
     telefono: '8888-8888',
+    correo: 'bautismo@example.test',
     estadoCivil: 'soltero',
     parroquiaOrigen: 'San Blas',
     provincia: 'Guanacaste',
@@ -100,6 +106,7 @@ suite('matrículas con PostgreSQL real', () => {
         AddUbicacionInscripcionCica1788000000039,
         AddNacionalidadCatequesisBautismo1788000000041,
         UnicidadMatriculasPendientes1793180000000,
+        AddCorreoSoftDeleteBautismo1793200000000,
       ],
     }).initialize();
     await db.runMigrations({ transaction: 'all' });
@@ -121,12 +128,26 @@ suite('matrículas con PostgreSQL real', () => {
       providers: [
         {
           provide: UsuarioService,
-          useValue: { credencialesVigentes: () => Promise.resolve(true) },
+          useValue: {
+            credencialesVigentes: () => Promise.resolve(true),
+            obtenerAccesoVigente: (id: number) =>
+              Promise.resolve({
+                roles: ['limitado'],
+                permisos: id === 9 ? ['catequesis'] : [],
+                accesoPanel: true,
+              }),
+          },
         },
         { provide: APP_GUARD, useClass: AuthGuard },
         { provide: APP_GUARD, useClass: RolesGuard },
       ],
-    }).compile();
+    })
+      .overrideProvider(BautismoMailService)
+      .useValue({
+        notificarInscripcion: () => Promise.resolve(),
+        notificarEstado: () => Promise.resolve(),
+      }) // el guardado y los estados son reales; solo evitamos enviar correos desde QA
+      .compile();
     app = modulo.createNestApplication();
     app.useGlobalPipes(
       new ValidationPipe({
@@ -254,6 +275,65 @@ suite('matrículas con PostgreSQL real', () => {
         0,
       );
     });
+
+    it(`${ruta}: exporta Excel real con Todos sin fechas y filtra por estado`, async () => {
+      for (let i = 0; i < 3; i++) {
+        await request(app.getHttpServer())
+          .post(ruta)
+          .send({
+            ...datos,
+            cedula: String(123456780 + i),
+          })
+          .expect(201);
+      }
+      const pagina = await request(app.getHttpServer())
+        .get(ruta)
+        .query({ page: 1, limit: 1 })
+        .auth(token, { type: 'bearer' })
+        .expect(200);
+      const id = (pagina.body as { data: { id: number }[] }).data[0].id;
+      await request(app.getHttpServer())
+        .put(`${ruta}/${id}/estado`)
+        .auth(token, { type: 'bearer' })
+        .send({
+          estado: 'Rechazada',
+          observacionAdministrativa: 'Datos de prueba incompletos',
+        })
+        .expect(200);
+
+      // Conserva el binario HTTP para abrir el mismo Excel que recibe el navegador.
+      const binario = (
+        res: IncomingMessage,
+        done: (error: Error | null, data?: Buffer) => void,
+      ) => {
+        const partes: Buffer[] = [];
+        res.on('data', (parte: Buffer) => partes.push(parte));
+        res.on('end', () => done(null, Buffer.concat(partes)));
+        res.on('error', done);
+      };
+      const todos = await request(app.getHttpServer())
+        .get(`${ruta}/exportar`)
+        .auth(token, { type: 'bearer' })
+        .buffer(true)
+        .parse(binario)
+        .expect(200);
+      const libro = new Workbook();
+      await libro.xlsx.load(todos.body as Buffer);
+      expect(libro.worksheets[0].rowCount).toBe(8); // cinco filas de encabezado + tres solicitudes, no solo la página visible
+      expect(todos.headers['content-disposition']).toContain('.xlsx');
+
+      const rechazadas = await request(app.getHttpServer())
+        .get(`${ruta}/exportar`)
+        .query({ estado: 'Rechazada' })
+        .auth(token, { type: 'bearer' })
+        .buffer(true)
+        .parse(binario)
+        .expect(200);
+      const filtrado = new Workbook();
+      await filtrado.xlsx.load(rechazadas.body as Buffer);
+      expect(filtrado.worksheets[0].rowCount).toBe(6);
+      expect(filtrado.worksheets[0].getCell('N6').value).toBe('Rechazada');
+    });
   }
 
   it('CICA rechaza provincia/cantón/distrito incompatibles sin guardar', async () => {
@@ -266,18 +346,24 @@ suite('matrículas con PostgreSQL real', () => {
 
   it('rollback y nueva aplicación conservan registros; los duplicados previos abortan sin borrarlos', async () => {
     const repo = db.getRepository(InscripcionCica);
-    await request(app.getHttpServer()).post('/cica').send(cica).expect(201);
-    await db.undoLastMigration({ transaction: 'all' });
-    expect(await repo.count()).toBe(1);
-    await request(app.getHttpServer()).post('/cica').send(cica).expect(201);
-    await expect(db.runMigrations({ transaction: 'all' })).rejects.toThrow(
-      'duplicadas',
-    );
-    expect(await repo.count()).toBe(2);
-    const duplicada = await repo.find({ order: { id: 'DESC' }, take: 1 });
-    await repo.update(duplicada[0].id, { estado: 'Rechazada' });
-    await db.runMigrations({ transaction: 'all' });
-    expect(await repo.count()).toBe(2);
-    await request(app.getHttpServer()).post('/cica').send(cica).expect(409);
+    const runner = db.createQueryRunner();
+    await runner.connect();
+    try {
+      const unicidad = new UnicidadMatriculasPendientes1793180000000();
+      await request(app.getHttpServer()).post('/cica').send(cica).expect(201);
+      // Se revierte esta migración puntual, no la última: ahora hay migraciones posteriores.
+      await unicidad.down(runner);
+      expect(await repo.count()).toBe(1);
+      await request(app.getHttpServer()).post('/cica').send(cica).expect(201);
+      await expect(unicidad.up(runner)).rejects.toThrow('duplicadas');
+      expect(await repo.count()).toBe(2);
+      const duplicada = await repo.find({ order: { id: 'DESC' }, take: 1 });
+      await repo.update(duplicada[0].id, { estado: 'Rechazada' });
+      await unicidad.up(runner);
+      expect(await repo.count()).toBe(2);
+      await request(app.getHttpServer()).post('/cica').send(cica).expect(409);
+    } finally {
+      await runner.release();
+    }
   });
 });

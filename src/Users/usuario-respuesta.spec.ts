@@ -19,7 +19,20 @@ const crearService = (usuario: Fila | null) => {
     })),
     save: guardar,
     // sirve tanto para reemplazar roles como para leerlos después de guardar
-    manager: { query: jest.fn().mockResolvedValue([{ clave: 'user' }]) },
+    manager: {
+      query: jest
+        .fn()
+        .mockImplementation((_sql: string, parametros: unknown[]) =>
+          Promise.resolve(
+            Array.isArray(parametros?.[0])
+              ? parametros[0].map((id: number) => ({
+                  usuario_id: id,
+                  clave: 'user',
+                }))
+              : [{ clave: 'user' }],
+          ),
+        ),
+    },
   } as unknown as Repository<Usuario>;
 
   const rolService = {

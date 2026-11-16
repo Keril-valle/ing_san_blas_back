@@ -108,9 +108,12 @@ export class BusquedaNormalizadaService {
     const libro = filtros.libro?.trim();
     const folio = filtros.folio?.trim();
     const asiento = filtros.asiento?.trim();
-    const libroParam = libro ? addParameter(libro) : null;
-    const folioParam = folio ? addParameter(folio) : null;
-    const asientoParam = asiento ? addParameter(asiento) : null;
+    const filtraActa =
+      !filtros.tipo || filtros.tipo === TipoSacramentoRegistro.Bautismo;
+    // No reservar parámetros que no aparecen en SQL al consultar otro tipo (PostgreSQL los rechaza).
+    const libroParam = filtraActa && libro ? addParameter(libro) : null;
+    const folioParam = filtraActa && folio ? addParameter(folio) : null;
+    const asientoParam = filtraActa && asiento ? addParameter(asiento) : null;
 
     const conditions = (
       personAliases: string[],
@@ -130,7 +133,7 @@ export class BusquedaNormalizadaService {
       }
       if (cedulaParam) {
         where.push(
-          `(${personAliases.map((alias) => `replace(lower(trim(${alias}.cedula)), '-', '') LIKE lower(${cedulaParam})`).join(' OR ')})`,
+          `(${personAliases.map((alias) => `regexp_replace(lower(${alias}.cedula), '[-\\s]', '', 'g') LIKE lower(${cedulaParam})`).join(' OR ')})`,
         );
       }
       if (desdeParam) where.push(`s.fecha_sacramento >= ${desdeParam}`);
@@ -148,10 +151,7 @@ export class BusquedaNormalizadaService {
     const unions: string[] = [];
 
     if (requestedTypes.includes(TipoSacramentoRegistro.Bautismo)) {
-      const whereBautismo = conditions(
-        ['p'],
-        TipoSacramentoRegistro.Bautismo,
-      );
+      const whereBautismo = conditions(['p'], TipoSacramentoRegistro.Bautismo);
       if (libroParam) {
         whereBautismo.push(`lower(b.libro) = lower(${libroParam})`);
       }
@@ -221,7 +221,7 @@ export class BusquedaNormalizadaService {
     const unionQuery = unions.join(' UNION ALL ');
     const countResult = await this.dataSource.query(
       `SELECT count(*)::int AS total FROM (${unionQuery}) AS resultados`,
-      parameters,
+      [...parameters],
     );
     const total = Number(countResult[0]?.total ?? 0);
     // Orden por defecto: el último sacramento registrado aparece primero (id DESC).
@@ -258,22 +258,80 @@ export class BusquedaNormalizadaService {
   async crear(dto: CreateSacramentoNormalizadoDto) {
     return this.dataSource
       .transaction(async (manager) => {
-        this.validarDetalle(dto);
-        const personas = await this.resolverPersonas(manager, dto);
-        await this.validarPrerequisitos(manager, personas);
-        await this.validarSinDuplicado(manager, personas);
-        const parent = await manager.getRepository(SacramentoRegistro).save({
-          tipo: dto.tipo,
-          idParroquia: dto.idParroquia,
-          idPresbitero: dto.idPresbitero ?? null,
-          fechaSacramento: dto.fechaSacramento,
-          observaciones: dto.observaciones ?? null,
-        });
-
-        await this.insertarDetalle(manager, parent.id, dto, personas);
-        return this.obtenerDetalle(manager, parent.id);
+        const registro = await this.crearRegistro(manager, dto);
+        return this.obtenerDetalle(manager, registro.id);
       })
       .catch((error: unknown) => this.convertirError(error));
+  }
+
+  // Ordena el envío por requisitos y confirma todas las actas en una única transacción.
+  async crearLote(sacramentos: CreateSacramentoNormalizadoDto[]) {
+    const orden = [
+      TipoSacramentoRegistro.Bautismo,
+      TipoSacramentoRegistro.Comunion,
+      TipoSacramentoRegistro.Confirmacion,
+      TipoSacramentoRegistro.Matrimonio,
+    ];
+    if (
+      !sacramentos.length ||
+      sacramentos.length > orden.length ||
+      new Set(sacramentos.map((acta) => acta.tipo)).size !== sacramentos.length
+    ) {
+      throw new BadRequestException(
+        'Envíe entre una y cuatro actas sin repetir tipos',
+      );
+    }
+    const ordenados = [...sacramentos].sort(
+      (a, b) => orden.indexOf(a.tipo) - orden.indexOf(b.tipo),
+    );
+    return this.dataSource
+      .transaction(async (manager) => {
+        const ids: number[] = [];
+        let titular: number | undefined;
+        for (const dto of ordenados) {
+          const registro = await this.crearRegistro(manager, dto, titular);
+          titular = registro.idPersona;
+          ids.push(registro.id);
+        } // deben ir en serie para que cada acta vea sus requisitos del mismo envío
+        const registros: (Record<string, unknown> | null)[] = [];
+        for (const id of ids) {
+          registros.push(await this.obtenerDetalle(manager, id));
+        } // la transacción comparte una conexión: tampoco se leen los detalles en paralelo
+        return registros;
+      })
+      .catch((error: unknown) => this.convertirError(error));
+  }
+
+  // Reutiliza la creación individual sin abrir transacciones independientes para cada acta.
+  private async crearRegistro(
+    manager: EntityManager,
+    dto: CreateSacramentoNormalizadoDto,
+    titularEsperado?: number,
+  ): Promise<{ id: number; idPersona: number }> {
+    this.validarDetalle(dto);
+    const personas = await this.resolverPersonas(manager, dto);
+    const idPersona =
+      personas.tipo === TipoSacramentoRegistro.Bautismo
+        ? personas.bautismo.idBautizado
+        : personas.tipo === TipoSacramentoRegistro.Matrimonio
+          ? personas.idContrayente1
+          : personas.idPersona;
+    if (titularEsperado !== undefined && titularEsperado !== idPersona) {
+      throw new BadRequestException(
+        'Todas las actas del envío deben pertenecer a la misma persona',
+      );
+    }
+    await this.validarPrerequisitos(manager, personas);
+    await this.validarSinDuplicado(manager, personas);
+    const parent = await manager.getRepository(SacramentoRegistro).save({
+      tipo: dto.tipo,
+      idParroquia: dto.idParroquia,
+      idPresbitero: dto.idPresbitero ?? null,
+      fechaSacramento: dto.fechaSacramento,
+      observaciones: dto.observaciones ?? null,
+    });
+    await this.insertarDetalle(manager, parent.id, dto, personas);
+    return { id: parent.id, idPersona };
   }
 
   // Devuelve un sacramento completo únicamente cuando se solicita su detalle.
@@ -364,10 +422,10 @@ export class BusquedaNormalizadaService {
         }
         if (dto.observaciones !== undefined)
           changes.observaciones = dto.observaciones;
-        if (Object.keys(changes).length > 0)
-          await repository.update(id, changes);
-
         await this.actualizarDetalle(manager, id, current.tipo, dto);
+        await this.validarPrerequisitosRegistro(manager, id, current.tipo);
+        if (Object.keys(changes).length > 0)
+          await repository.update(id, changes); // nada queda guardado si la persona no cumple la cadena sacramental
         return this.obtenerDetalle(manager, id);
       })
       .catch((error: unknown) => this.convertirError(error));
@@ -422,7 +480,9 @@ export class BusquedaNormalizadaService {
         );
 
         const idsPersona = personas
-          .map((row: { persona_id?: number | string }) => Number(row.persona_id))
+          .map((row: { persona_id?: number | string }) =>
+            Number(row.persona_id),
+          )
           .filter((personaId: number) => Number.isInteger(personaId));
 
         if (idsPersona.length === 0) {
@@ -639,21 +699,69 @@ export class BusquedaNormalizadaService {
     return { idContrayente1: contrayente1, idContrayente2: contrayente2 };
   }
 
-  // Exige bautismo previo para los sacramentos que dependen de ese registro.
+  // Exige todos los sacramentos previos guardados en el expediente de la misma persona.
   private async validarPrerequisitos(
     manager: EntityManager,
     personas: PersonasResueltas,
   ): Promise<void> {
     if (personas.tipo === TipoSacramentoRegistro.Bautismo) return;
 
-    // Para matrimonio solo se valida el Bautismo del primer contrayente,
-    // que es la persona dueña del expediente. El segundo contrayente puede
-    // no tener un Bautismo registrado en este sistema.
+    // Se valida al dueño del expediente; el cónyuge puede tener sus actas en otra parroquia.
     const ids =
       personas.tipo === TipoSacramentoRegistro.Matrimonio
         ? [personas.idContrayente1]
         : [personas.idPersona];
     await this.validarPersonasBautizadas(manager, ids);
+    if (personas.tipo === TipoSacramentoRegistro.Comunion) return;
+    const idPersona = ids[0];
+    const comunion = await manager
+      .getRepository(ComunionRegistro)
+      .findOneBy({ idPersona });
+    if (!comunion) {
+      throw new BadRequestException(
+        'La persona debe tener la comunión registrada antes de guardar este sacramento',
+      );
+    }
+    if (personas.tipo === TipoSacramentoRegistro.Matrimonio) {
+      const confirmacion = await manager
+        .getRepository(ConfirmacionRegistro)
+        .findOneBy({ idPersona });
+      if (!confirmacion) {
+        throw new BadRequestException(
+          'La persona debe tener la confirmación registrada antes de guardar el matrimonio',
+        );
+      }
+    }
+  }
+
+  // Revalida también un PUT sin datos de persona para no mantener editable un acta con requisitos faltantes.
+  private async validarPrerequisitosRegistro(
+    manager: EntityManager,
+    idSacramento: number,
+    tipo: TipoSacramentoRegistro,
+  ): Promise<void> {
+    if (tipo === TipoSacramentoRegistro.Bautismo) return;
+    if (tipo === TipoSacramentoRegistro.Matrimonio) {
+      const detalle = await manager
+        .getRepository(MatrimonioRegistro)
+        .findOneBy({ idSacramento });
+      if (!detalle)
+        throw new NotFoundException('Detalle de matrimonio no encontrado');
+      await this.validarPrerequisitos(manager, {
+        tipo,
+        idContrayente1: detalle.idContrayente1,
+        idContrayente2: detalle.idContrayente2,
+      });
+      return;
+    }
+    const detalle =
+      tipo === TipoSacramentoRegistro.Comunion
+        ? await manager.getRepository(ComunionRegistro).findOneBy({ idSacramento })
+        : await manager
+            .getRepository(ConfirmacionRegistro)
+            .findOneBy({ idSacramento });
+    if (!detalle) throw new NotFoundException('Detalle sacramental no encontrado');
+    await this.validarPrerequisitos(manager, { tipo, idPersona: detalle.idPersona });
   }
 
   private async validarPersonasBautizadas(
@@ -842,8 +950,7 @@ export class BusquedaNormalizadaService {
           manager,
           seccion as PersonaDetalleSacramentoDto,
         );
-        // No se revalida el bautismo al actualizar: el registro ya existe y fue validado al crearse,
-        // así el PUT funciona con actas ya existentes aunque el bautismo venga de datos previos.
+        // La cadena se revalida después de actualizar el detalle, dentro de la misma transacción.
         await manager
           .getRepository(ComunionRegistro)
           .update({ idSacramento: id }, { idPersona });
@@ -922,7 +1029,7 @@ export class BusquedaNormalizadaService {
         s.observaciones,
         json_build_object('id', pa.id_parroquia, 'nombre', pa.nombre, 'barrio', pa.barrio, 'distrito', pa.distrito, 'canton', pa.canton, 'provincia', pa.provincia) AS parroquia,
         CASE WHEN pr.id_presbitero IS NOT NULL
-          THEN json_build_object('id', pr.id_presbitero, 'nombre', pr.nombre, 'primer_apellido', pr.primer_apellido, 'segundo_apellido', pr.segundo_apellido)
+          THEN json_build_object('id', pr.id_presbitero, 'nombre', pr.nombre, 'primerApellido', pr.primer_apellido, 'segundoApellido', pr.segundo_apellido)
           ELSE NULL END AS presbitero,
         json_build_object(
           'bautizado', ${this.personaJson('bt')},
@@ -978,7 +1085,7 @@ export class BusquedaNormalizadaService {
         s.observaciones,
         json_build_object('id', pa.id_parroquia, 'nombre', pa.nombre, 'barrio', pa.barrio, 'distrito', pa.distrito, 'canton', pa.canton, 'provincia', pa.provincia) AS parroquia,
         CASE WHEN pr.id_presbitero IS NOT NULL
-          THEN json_build_object('id', pr.id_presbitero, 'nombre', pr.nombre, 'primer_apellido', pr.primer_apellido, 'segundo_apellido', pr.segundo_apellido)
+          THEN json_build_object('id', pr.id_presbitero, 'nombre', pr.nombre, 'primerApellido', pr.primer_apellido, 'segundoApellido', pr.segundo_apellido)
           ELSE NULL END AS presbitero,
         json_build_object('persona', ${this.personaJson('p')}) AS detalle
       FROM sacramento s
@@ -1011,7 +1118,7 @@ export class BusquedaNormalizadaService {
         s.observaciones,
         json_build_object('id', pa.id_parroquia, 'nombre', pa.nombre, 'barrio', pa.barrio, 'distrito', pa.distrito, 'canton', pa.canton, 'provincia', pa.provincia) AS parroquia,
         CASE WHEN pr.id_presbitero IS NOT NULL
-          THEN json_build_object('id', pr.id_presbitero, 'nombre', pr.nombre, 'primer_apellido', pr.primer_apellido, 'segundo_apellido', pr.segundo_apellido)
+          THEN json_build_object('id', pr.id_presbitero, 'nombre', pr.nombre, 'primerApellido', pr.primer_apellido, 'segundoApellido', pr.segundo_apellido)
           ELSE NULL END AS presbitero,
         json_build_object('persona', ${this.personaJson('p')}) AS detalle
       FROM sacramento s
@@ -1047,7 +1154,7 @@ export class BusquedaNormalizadaService {
         s.observaciones,
         json_build_object('id', pa.id_parroquia, 'nombre', pa.nombre, 'barrio', pa.barrio, 'distrito', pa.distrito, 'canton', pa.canton, 'provincia', pa.provincia) AS parroquia,
         CASE WHEN pr.id_presbitero IS NOT NULL
-          THEN json_build_object('id', pr.id_presbitero, 'nombre', pr.nombre, 'primer_apellido', pr.primer_apellido, 'segundo_apellido', pr.segundo_apellido)
+          THEN json_build_object('id', pr.id_presbitero, 'nombre', pr.nombre, 'primerApellido', pr.primer_apellido, 'segundoApellido', pr.segundo_apellido)
           ELSE NULL END AS presbitero,
         json_build_object(
           'contrayente1', ${this.personaJson('c1')},
@@ -1089,7 +1196,6 @@ export class BusquedaNormalizadaService {
       ${fuentePersona}
     `;
   }
-
 
   private convertirError(error: unknown): never {
     if (

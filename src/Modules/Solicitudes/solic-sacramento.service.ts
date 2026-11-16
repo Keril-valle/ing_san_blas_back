@@ -239,41 +239,47 @@ export class SolicSacramentoService {
     return solicitudes;
   }
 
+  // Lee y cambia el estado bajo el mismo bloqueo para no competir con un rechazo de otra sesión.
   async CambiarEstadoSolicitud(id: number, nuevoEstado: EstadoSolicitud) {
-    const solicitud = await this.solicSacraRepository.findOneBy({ id });
-    if (!solicitud) {
-      throw new NotFoundException(`Solicitud con ID ${id} no encontrada`);
-    }
+    return this.solicSacraRepository.manager.transaction(async (manager) => {
+      const solicitud = await manager.findOne(SolicSacramento, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!solicitud) {
+        throw new NotFoundException(`Solicitud con ID ${id} no encontrada`);
+      }
 
-    if (isEstadoArchivado(solicitud.Estado)) {
-      throw new BadRequestException(
-        'La solicitud está archivada y no puede modificarse',
-      );
-    }
+      if (isEstadoArchivado(solicitud.Estado)) {
+        throw new BadRequestException(
+          'La solicitud está archivada y no puede modificarse',
+        );
+      }
 
-    if (
-      nuevoEstado !== EstadoSolicitud.ARCHIVADA &&
-      !isEstadoPendiente(solicitud.Estado)
-    ) {
-      throw new BadRequestException(
-        'Esta solicitud ya fue procesada y no puede modificarse',
-      );
-    }
+      if (
+        nuevoEstado !== EstadoSolicitud.ARCHIVADA &&
+        !isEstadoPendiente(solicitud.Estado)
+      ) {
+        throw new BadRequestException(
+          'Esta solicitud ya fue procesada y no puede modificarse',
+        );
+      }
 
-    solicitud.Estado = nuevoEstado;
-    solicitud.FechaArchivo =
-      nuevoEstado === EstadoSolicitud.ARCHIVADA ? new Date() : null;
-    try {
-      return await this.solicSacraRepository.save(solicitud);
-    } catch (error) {
-      this.logger.error(
-        `Error al guardar los cambios de la solicitud sacramental con ID ${id}`,
-        error instanceof Error ? error.stack : String(error),
-      );
-      throw new InternalServerErrorException(
-        'Error al guardar los cambios, intentá de nuevo',
-      );
-    }
+      solicitud.Estado = nuevoEstado;
+      solicitud.FechaArchivo =
+        nuevoEstado === EstadoSolicitud.ARCHIVADA ? new Date() : null;
+      try {
+        return await manager.save(solicitud);
+      } catch (error) {
+        this.logger.error(
+          `Error al guardar los cambios de la solicitud sacramental con ID ${id}`,
+          error instanceof Error ? error.stack : String(error),
+        );
+        throw new InternalServerErrorException(
+          'Error al guardar los cambios, intentá de nuevo',
+        );
+      }
+    });
   }
 
   async verEstadoSolicitud(id: number) {
@@ -343,6 +349,7 @@ export class SolicSacramentoService {
     try {
       const solicitud = await queryRunner.manager.findOne(SolicSacramento, {
         where: { id },
+        lock: { mode: 'pessimistic_write' }, // comparte el bloqueo de aprobación hasta guardar también la auditoría
       });
       if (!solicitud) {
         throw new NotFoundException(`Solicitud con ID ${id} no encontrada`);
